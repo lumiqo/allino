@@ -630,28 +630,35 @@ func (c *callSQLStrategy) Free(
 	return err
 }
 
-func (c *callSQLStrategy) Result(
+func (c *callSQLStrategy) Result(ctx context.Context, key string, volatile bool) (JobInfo, []byte, []byte, error) {
+	ji, _, output, errJSON, err := c.resultWithInput(ctx, key, volatile)
+	return ji, output, errJSON, err
+}
+
+// Read input and output from the same row so authorization cannot use a stale
+// snapshot or race a refresh of the result it protects.
+func (c *callSQLStrategy) resultWithInput(
 	ctx context.Context,
 	key string,
 	volatile bool,
-) (JobInfo, []byte, []byte, error) {
+) (JobInfo, []byte, []byte, []byte, error) {
 
 	var row *sql.Row
 	if volatile {
 		row = c.db.QueryRowContext(ctx, `
-	SELECT key, handler, version, status, parentid, rootid, created_at, updated_at, output, error
+	SELECT key, handler, version, status, parentid, rootid, created_at, updated_at, input, output, error
 	FROM executions
 	WHERE key = ?
 	`, key)
 	} else {
 		row = c.db.QueryRowContext(ctx, `
-	SELECT key, handler, version, status, parentid, rootid, created_at, updated_at, output, error
+	SELECT key, handler, version, status, parentid, rootid, created_at, updated_at, input, output, error
 	FROM executions_results
 	WHERE key = ?
 	`, key)
 	}
 
-	var out, errb []byte
+	var input, out, errb []byte
 	var ji JobInfo
 	if err := row.Scan(
 		&ji.JobID,
@@ -662,18 +669,19 @@ func (c *callSQLStrategy) Result(
 		&ji.Meta.RootID,
 		&ji.CreatedAt,
 		&ji.UpdatedAt,
+		&input,
 		&out,
 		&errb,
 	); err != nil {
 		c.logger.Info(err.Error())
-		return ji, nil, nil, ErrJobNotFound
+		return ji, nil, nil, nil, ErrJobNotFound
 	}
 
 	if ji.Meta.Status != statusDone && ji.Meta.Status != statusError {
-		return ji, nil, nil, NewJobPendingError(key, "job not finished yet")
+		return ji, nil, nil, nil, NewJobPendingError(key, "job not finished yet")
 	}
 
-	return ji, out, errb, nil
+	return ji, input, out, errb, nil
 }
 
 func (c *callSQLStrategy) Wait(
@@ -962,6 +970,13 @@ func (c *callSQLStrategy) Total(ctx context.Context, jobid ...string) (map[strin
 	if len(jobid) == 0 {
 		query := `SELECT status, count FROM execution_counts WHERE rootid = '*';`
 		rows, err = c.db.QueryContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+	} else if jobid[0] != "*" {
+		query := `SELECT status, COUNT(*) FROM executions WHERE key = ? OR rootid = ? GROUP BY status`
+		rows, err = c.db.QueryContext(ctx, query, jobid[0], jobid[0])
 		if err != nil {
 			return nil, err
 		}

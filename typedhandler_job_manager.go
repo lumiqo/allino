@@ -211,7 +211,17 @@ func (jobm *jobManager) runTask(sv *Server, opt *Option, jtask JobTask, delay ti
 	if !r.config.Log.Silent {
 		r.logger.Info("job started", zap.String("handler", jtask.Handler()), zap.String("requestid", jtask.Key()))
 	}
-	_, outjson, errjson, syserr := opt.invoker(r, jtask.Handler(), jtask.Meta().Version, jtask.Input(), false, nil)
+	var outjson, errjson []byte
+	var syserr error
+	if opt.Job.Reauthorize != nil {
+		syserr = opt.Job.Reauthorize(r)
+	}
+	if syserr == nil {
+		syserr = r.checkJobKeyScope(opt, jtask.Key())
+	}
+	if syserr == nil {
+		_, outjson, errjson, syserr = opt.invoker(r, jtask.Handler(), jtask.Meta().Version, jtask.Input(), false, nil)
+	}
 	if leaseLost.Load() || ctx.Err() != nil {
 		return
 	}
@@ -258,37 +268,36 @@ func (jobm *jobManager) tryFinish() {
 	}
 }
 func (jobm *jobManager) WaitForJob(ctx context.Context, c callStrategy, jobid string, progressf func(doneCount, errCount, total int)) error {
-	jobm.waiting.Store(true)
-	defer jobm.waiting.Store(false)
+	// Total(jobid) counts the requested root and its descendants. Failure is
+	// reported through progress; completion means no queued or leased work remains.
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	tickerfn := func() {
-		counts, err := c.Total(ctx, "*")
-		if err == nil && progressf != nil {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		target := jobid
+		if target == "" {
+			target = "*"
+		}
+		counts, err := c.Total(ctx, target)
+		if err != nil {
+			return err
+		}
+		if progressf != nil {
 			total := 0
-			for _, v := range counts {
-				total += v
+			for _, n := range counts {
+				total += n
 			}
 			progressf(jobStatusCount(counts, statusDone), jobStatusCount(counts, statusError), total)
 		}
-	}
-	for {
-		select {
-		case <-jobm.doneCh:
-			counts, err := c.Total(ctx, "*")
-			if err != nil {
-				return err
-			}
-			if jobStatusCount(counts, statusQueued) > 0 || jobStatusCount(counts, statusLeased) > 0 {
-				continue
-			}
-			tickerfn()
+		if jobStatusCount(counts, statusQueued) == 0 && jobStatusCount(counts, statusLeased) == 0 {
 			return nil
+		}
+		select {
 		case <-ctx.Done():
-			tickerfn()
 			return ctx.Err()
 		case <-ticker.C:
-			tickerfn()
 		}
 	}
 }

@@ -29,14 +29,18 @@ type Option struct {
 	// Session
 	Session SessionOption
 
+	// RequireAuth applies to all invocation transports. The zero value permits anonymous calls.
+	RequireAuth bool
+
 	// ACL
 	ACLResource string
 	ACLAction   string
 
 	// Job
-	Cron    string
-	JobMode string
-	Job     JobOption
+	CronServiceID string // Optional trusted service identity for scheduled invocations.
+	Cron          string
+	JobMode       string
+	Job           JobOption
 
 	// Pipeline (experimental)
 	Next []Function

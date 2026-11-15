@@ -28,7 +28,12 @@ func (r *Server) TypedHandle(th Function) {
 				rr := NewRuntime(r, nil)
 				defer rr.do_defer()
 				rr.cache.req_type = REQUEST_CRON
-				th.Handlefunc(rr, nil)
+				if id := th.Options().CronServiceID; id != "" {
+					rr.AssumeService(id, id)
+				}
+				if _, err := th.Handlefunc(rr, nil); err != nil {
+					r.Logger.Error("cron execution failed", zap.String("handler", th.Options().Name), zap.Error(err))
+				}
 			})
 			if err == nil {
 				th.Options().cronid = eid
@@ -85,7 +90,7 @@ func (r *Server) TypedHandle(th Function) {
 func (s *Server) TypedHandleWithPath(pattern string, th Function) {
 	nth := th.Copy()
 	nth.Options().Path = pattern
-	s.TypedHandle(th)
+	s.TypedHandle(nth)
 }
 
 func (r *Server) TypedHandleFiber(options Option, h fiber.Handler) {

@@ -459,6 +459,9 @@ func (rw *GenericFunction[T, U, E]) HandleRequest(r *Runtime) {
 func (rw *GenericFunction[T, U, E]) Handlefunc(r *Runtime, input any) (output any, err error) {
 	var inT T
 	inT, _ = input.(T)
+	if err := r.enforceACL(rw.options, inT); err != nil {
+		return nil, err
+	}
 	return rw.handlefunc(r, inT)
 }
 

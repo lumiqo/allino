@@ -331,6 +331,11 @@ func (r *Runtime) SessionID(setcookie bool) string {
 }
 
 func (r *Runtime) AssumeUser(uid, displayname string, writable bool) {
+	r.cache.servicePrincipal = false
+	r.cache.cachedErr = nil
+	r.cache.cachedJWTBody = nil
+	r.cache.jwtdecodedbyclaims = nil
+	r.cache.jwtdecodedbytag = nil
 	r.cache.cachedLogin = true
 	r.cache.cachedUid = uid
 	r.cache.cachedName = displayname

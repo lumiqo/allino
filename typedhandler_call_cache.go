@@ -56,7 +56,11 @@ func (rw *GenericFunction[T, U, E]) CallCache(r *Runtime, input T) (output U, in
 	if err != nil {
 		return output, info, err
 	}
-	key := encodeJobID(encodeHandlerName(rw.options), input, inJSON, "")
+	marker, err := r.scopedJobMarker(rw.options, "")
+	if err != nil {
+		return output, info, err
+	}
+	key := encodeJobID(encodeHandlerName(rw.options), input, inJSON, marker)
 	var outJSON []byte
 	var status int
 	// Prefer the saved snapshot. Existing completed rows remain readable before

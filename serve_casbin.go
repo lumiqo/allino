@@ -112,7 +112,13 @@ func (r *Runtime) Enforcer() *casbin.SyncedEnforcer {
 }
 
 func (r *Runtime) enforceACL(opt *Option, input any) error {
-	if opt == nil || opt.ACLResource == "" {
+	if opt == nil {
+		return nil
+	}
+	if err := r.checkAuthentication(opt); err != nil {
+		return err
+	}
+	if opt.ACLResource == "" {
 		return nil
 	}
 	enforcer := r.Enforcer()
@@ -124,7 +130,7 @@ func (r *Runtime) enforceACL(opt *Option, input any) error {
 	if err != nil {
 		return err
 	}
-	tenant, err := r.Claim(r.config.Casbin.TenantClaim)
+	tenant, err := r.Claim(r.tenantClaimName())
 	if err != nil {
 		return err
 	}

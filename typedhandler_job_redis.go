@@ -3,6 +3,7 @@ package allino
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -54,6 +55,7 @@ func (rw *GenericFunction[T, U, E]) call_stream(r *Runtime, input T, fromcall bo
 		Values: map[string]interface{}{
 			"input":   string(inJSON),
 			"version": handlerVersion(rw.options),
+			"user":    streamJobUser(r.snapshotJobUser()),
 		},
 	}).Result()
 	if err != nil {
@@ -95,6 +97,10 @@ func callRedisInit(s *Server, opt *Option) error {
 			return fmt.Errorf("handler `%s` requires redis, but redis not initialized ", opt.Name)
 		}
 
+		if s.jobManager == nil {
+			s.jobManager = newJobManager()
+		}
+		s.jobManager.Init(s)
 		if s.callRedisStrategy == nil {
 			s.callRedisStrategy = &callRedisStrategy{
 				server:      s,
@@ -106,7 +112,11 @@ func callRedisInit(s *Server, opt *Option) error {
 
 		// OnXGroupCreateMkStream calc init point from backup.
 		if opt.Job.OnStreamInit != nil {
-			rst.start, _ = opt.Job.OnStreamInit()
+			var err error
+			rst.start, err = opt.Job.OnStreamInit()
+			if err != nil {
+				return fmt.Errorf("stream init: %w", err)
+			}
 		}
 
 		if rst.start == "" {
@@ -127,28 +137,54 @@ func callRedisInit(s *Server, opt *Option) error {
 			}
 			r := NewRuntime(s, nil)
 			defer r.do_defer()
+			r.ctx = ctx
 			r.cache.requestid = reqid
 			r.cache.req_type = REQUEST_STREAM
+			if raw, exists := msg.Values["user"]; exists {
+				text, ok := raw.(string)
+				if !ok {
+					return ErrStreamInputDecodeFailed
+				}
+				var user *jobUser
+				if err := json.Unmarshal([]byte(text), &user); err != nil {
+					return ErrStreamInputDecodeFailed
+				}
+				r.restoreJobUser(user)
+			}
+			if opt.Job.Reauthorize != nil {
+				if err := opt.Job.Reauthorize(r); err != nil {
+					return err
+				}
+			}
 
 			versionstr, ok := version.(string)
 			if !ok {
 				return ErrStreamInputDecodeFailed
 			}
 
-			updated := false
 			if hasMajorOrMinorVersionDiff(versionstr, handlerVersion(opt)) {
-				var updatein any
-				updated, updatein = opt.Job.OnInputUpgrade(versionstr, time.Now(), []byte(injson))
-				if updated {
-					updatebuf, err := json.Marshal(updatein)
-					if err != nil {
-						injson = string(updatebuf)
-					}
+				if opt.Job.OnInputUpgrade == nil {
+					return ErrStreamInputDecodeFailed
 				}
+				updated, updatein := opt.Job.OnInputUpgrade(versionstr, time.Now(), []byte(injson))
+				if !updated {
+					return ErrStreamInputDecodeFailed
+				}
+				updatebuf, err := json.Marshal(updatein)
+				if err != nil {
+					return fmt.Errorf("stream input upgrade: %w", err)
+				}
+				injson = string(updatebuf)
+				versionstr = handlerVersion(opt)
 			}
-
-			opt.invoker(r, encodeHandlerName(opt), versionstr, []byte(injson), false, nil)
-			return nil
+			_, _, errjson, err := opt.invoker(r, encodeHandlerName(opt), versionstr, []byte(injson), false, nil)
+			if err != nil {
+				return err
+			}
+			if len(errjson) > 0 {
+				return errors.New("stream handler returned an application error")
+			}
+			return ctx.Err()
 		}
 
 		s.callRedisStrategy.AddStream(rst)
@@ -178,23 +214,28 @@ func (c *callRedisStrategy) IsTarget(opt *Option) bool {
 
 func (c *callRedisStrategy) Received(ctx context.Context, stream string, msg redis.XMessage, finfn func()) error {
 	st := c.streamTypes[stream]
-	if st != nil && st.listener != nil {
-		c.server.jobManager.Do(func() {
-			err := st.listener(ctx, msg.ID, msg)
-			if err != nil {
-				if !c.server.Config.Log.Silent {
-					c.server.Logger.Info(
-						"redis stream error",
-						zap.Error(err),
-					)
-				}
-			}
-			if finfn != nil {
-				finfn()
-			}
-		})
+	if st == nil || st.listener == nil {
+		return fmt.Errorf("unknown stream: %s", stream)
 	}
-	return nil
+	result := make(chan error, 1)
+	if !c.server.jobManager.Do(func() {
+		err := st.listener(ctx, msg.ID, msg)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil && finfn != nil {
+			finfn()
+		}
+		result <- err
+	}) {
+		return context.Canceled
+	}
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *callRedisStrategy) AddStream(streamtype *RedisStreamType) error {
@@ -203,7 +244,6 @@ func (c *callRedisStrategy) AddStream(streamtype *RedisStreamType) error {
 	return nil
 }
 
-// 修正案
 func makeStreams(streamTypes map[string]*RedisStreamType) []string {
 	keys := make([]string, 0, len(streamTypes))
 	ids := make([]string, 0, len(streamTypes))
@@ -218,7 +258,10 @@ func (c *callRedisStrategy) StartListen(ctx context.Context, forcedone context.C
 	for _, st := range c.streamTypes {
 
 		// まず現状を確認
-		info, _ := c.server.Redis.XInfoStream(ctx, st.Stream).Result()
+		info, infoErr := c.server.Redis.XInfoStream(ctx, st.Stream).Result()
+		if infoErr != nil && !strings.Contains(infoErr.Error(), "no such key") {
+			return fmt.Errorf("stream info: %w", infoErr)
+		}
 
 		if info != nil && st.TTL != 0 {
 
@@ -227,7 +270,7 @@ func (c *callRedisStrategy) StartListen(ctx context.Context, forcedone context.C
 			thresholdID := fmt.Sprintf("%d-0", durAgo)
 			trimmed, err := c.server.Redis.XTrimMinID(ctx, st.Stream, thresholdID).Result()
 			if err != nil {
-				return fmt.Errorf("failed to destroy group: %w", err)
+				return fmt.Errorf("failed to trim stream: %w", err)
 			}
 
 			if !c.server.Config.Log.Silent && trimmed > 0 {
@@ -239,7 +282,10 @@ func (c *callRedisStrategy) StartListen(ctx context.Context, forcedone context.C
 				)
 			}
 
-			info, _ = c.server.Redis.XInfoStream(ctx, st.Stream).Result()
+			info, infoErr = c.server.Redis.XInfoStream(ctx, st.Stream).Result()
+			if infoErr != nil {
+				return fmt.Errorf("stream info after trim: %w", infoErr)
+			}
 		}
 
 		if info == nil {
@@ -280,7 +326,10 @@ func (c *callRedisStrategy) StartListen(ctx context.Context, forcedone context.C
 		// 既にストリームがある場合には REPLAY を考える
 		if st.inited {
 			found := false
-			infocons, _ := c.server.Redis.XInfoConsumers(ctx, st.Stream, c.group).Result()
+			infocons, infoErr := c.server.Redis.XInfoConsumers(ctx, st.Stream, c.group).Result()
+			if infoErr != nil && !strings.Contains(infoErr.Error(), "NOGROUP") {
+				return fmt.Errorf("stream consumers: %w", infoErr)
+			}
 			for _, infocon := range infocons {
 				if infocon.Name == c.consumer {
 					found = true
@@ -303,7 +352,7 @@ func (c *callRedisStrategy) StartListen(ctx context.Context, forcedone context.C
 						return fmt.Errorf("failed to replay group: %w", err)
 					}
 
-					err = c.server.Redis.XGroupCreateMkStream(ctx, st.Stream, c.group, st.start).Err()
+					err = c.server.Redis.XGroupCreateMkStream(ctx, st.Stream, c.group, st.lastId).Err()
 					if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
 						return fmt.Errorf("failed to create group: %w", err)
 					}
@@ -316,6 +365,9 @@ func (c *callRedisStrategy) StartListen(ctx context.Context, forcedone context.C
 				}
 
 				err := c.server.Redis.XGroupDestroy(ctx, st.Stream, c.group).Err()
+				if err != nil {
+					return fmt.Errorf("failed to destroy group: %w", err)
+				}
 				err = c.server.Redis.XGroupCreateMkStream(
 					ctx,
 					st.Stream,
@@ -346,73 +398,69 @@ func (c *callRedisStrategy) StartListen(ctx context.Context, forcedone context.C
 	}
 
 	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-
-				if !c.server.Config.Log.Silent {
-					c.server.Logger.Debug(
-						"redis stream XReadGroup",
-						zap.Strings("streams", c.streams),
-						zap.String("group", c.group),
-						zap.String("consumer", c.consumer),
-					)
-				}
-				// Stream を block listen
-				res, err := c.server.Redis.XReadGroup(ctx, &redis.XReadGroupArgs{
-					Group:    c.group,
-					Consumer: c.consumer,
-					Streams:  c.streams,
-					Count:    1,
-					Block:    5 * time.Second,
-					NoAck:    false,
-				}).Result()
-
-				if err != nil {
-					if err == redis.Nil {
+		// The group and consumer are stable per ServerID. Recover this consumer's
+		// PEL on restart and after handler/ACK failures. Advance past poison messages
+		// so they cannot starve other pending entries or new deliveries.
+		cursors := make(map[string]string)
+		var nextPending time.Time
+		deliver := func(stream string, msg redis.XMessage) {
+			err := c.Received(ctx, stream, msg, nil)
+			if err == nil {
+				err = c.server.Redis.XAck(forcedone, stream, c.group, msg.ID).Err()
+			}
+			if err != nil && !c.server.Config.Log.Silent {
+				c.server.Logger.Error("redis stream delivery failed; message remains pending",
+					zap.String("stream", stream), zap.String("id", msg.ID), zap.Error(err))
+			}
+		}
+		for ctx.Err() == nil {
+			if !time.Now().Before(nextPending) {
+				nextPending = time.Now().Add(time.Second)
+				for stream := range c.streamTypes {
+					cursor := cursors[stream]
+					if cursor == "" {
+						cursor = "0"
+					}
+					pending, err := c.server.Redis.XReadGroup(ctx, &redis.XReadGroupArgs{
+						Group: c.group, Consumer: c.consumer, Streams: []string{stream, cursor}, Count: 100, Block: -1,
+					}).Result()
+					if err != nil && err != redis.Nil {
+						if !c.server.Config.Log.Silent {
+							c.server.Logger.Error("redis stream pending read failed", zap.Error(err))
+						}
 						continue
 					}
-
-					if !c.server.Config.Log.Silent {
-						c.server.Logger.Error(
-							"redis stream XReadGroup error",
-							zap.String("group", c.group),
-							zap.String("consumer", c.consumer),
-							zap.Strings("stream", c.streams),
-							zap.Error(err),
-						)
-					}
-
-					time.Sleep(1 * time.Second)
-					continue
-				}
-
-				for _, stream := range res {
-					for _, msg := range stream.Messages {
-						c.Received(ctx, stream.Stream, msg, func() {
-							// ACK
-							err := c.server.Redis.XAck(
-								forcedone,
-								stream.Stream,
-								c.group,
-								msg.ID,
-							).Err()
-
-							if err != nil {
-								if !c.server.Config.Log.Silent {
-									c.server.Logger.Error(
-										"redis stream XAck error",
-										zap.String("stream", stream.Stream),
-										zap.String("group", c.group),
-										zap.String("consumer", c.consumer),
-										zap.Error(err),
-									)
+					cursors[stream] = "0"
+					for _, batch := range pending {
+						for _, msg := range batch.Messages {
+							cursors[stream] = msg.ID
+							// Redis can retain PEL entries whose payload was removed by TTL.
+							if len(msg.Values) == 0 {
+								if err := c.server.Redis.XAck(forcedone, stream, c.group, msg.ID).Err(); err != nil && !c.server.Config.Log.Silent {
+									c.server.Logger.Error("redis stream deleted entry ACK failed", zap.Error(err))
 								}
+								continue
 							}
-						})
+							deliver(stream, msg)
+						}
 					}
+				}
+			}
+			res, err := c.server.Redis.XReadGroup(ctx, &redis.XReadGroupArgs{
+				Group: c.group, Consumer: c.consumer, Streams: c.streams, Count: 1, Block: time.Second,
+			}).Result()
+			if err != nil && err != redis.Nil {
+				if !c.server.Config.Log.Silent && ctx.Err() == nil {
+					c.server.Logger.Error("redis stream read failed", zap.Error(err))
+				}
+				if !waitJobContext(ctx, time.Second) {
+					return
+				}
+				continue
+			}
+			for _, batch := range res {
+				for _, msg := range batch.Messages {
+					deliver(batch.Stream, msg)
 				}
 			}
 		}
@@ -436,64 +484,28 @@ func (c *callRedisStrategy) replayUntilLastID(
 	}
 
 	current := startId
-
 	for {
-		if !c.server.Config.Log.Silent {
-			c.server.Logger.Debug(
-				"redis stream XRead start",
-				zap.String("stream", stream),
-				zap.String("current", current),
-			)
-		}
-
-		res, err := c.server.Redis.XRead(ctx, &redis.XReadArgs{
-			Streams: []string{
-				stream,
-				current,
-			},
-			Count: 100,
-			Block: 1 * time.Second,
-		}).Result()
-
+		// Bound the snapshot even when the original last entry has been trimmed.
+		messages, err := c.server.Redis.XRangeN(ctx, stream, "("+current, lastId, 100).Result()
 		if err != nil {
-			if err == redis.Nil {
-				break
+			return fmt.Errorf("redis stream replay: %w", err)
+		}
+		if len(messages) == 0 {
+			return nil
+		}
+		for _, msg := range messages {
+			if err := c.Received(ctx, stream, msg, nil); err != nil {
+				return err
 			}
-
-			return fmt.Errorf("redis stream XRead error: %w", err)
-		}
-
-		if len(res) == 0 {
-			break
-		}
-
-		done := false
-
-		for _, s := range res {
-			for _, msg := range s.Messages {
-
-				// 処理
-				c.Received(ctx, s.Stream, msg, func() {})
+			if fn != nil {
 				fn()
-
-				// 次回開始位置
-				current = msg.ID
-
-				// 起動時点の末尾まで到達
-				if msg.ID == lastId {
-					done = true
-					break
-				}
 			}
-
-			if done {
-				break
-			}
-		}
-
-		if done {
-			break
+			current = msg.ID
 		}
 	}
-	return nil
+}
+
+func streamJobUser(user *jobUser) string {
+	data, _ := json.Marshal(user)
+	return string(data)
 }

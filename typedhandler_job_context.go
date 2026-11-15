@@ -25,7 +25,7 @@ func (c *jobExecutionContext) JobMeta(status int) *JobMeta {
 		resources: c.opt.Job.Resources,
 		Version:   handlerVersion(c.opt),
 		Status:    status,
-		ParentID:  c.JobID(),
+		ParentID:  c.r.cache.parentjobid,
 		RootID:    c.r.cache.rootjobid,
 		Priority:  c.opt.Job.Priority,
 	}
@@ -51,6 +51,9 @@ func (c *jobExecutionContext) MarshalCheck() error {
 		if _, ok := c.input.(ResourceRequest); !ok {
 			return fmt.Errorf("job input must implement ResourceRequest.ResourceKey() string")
 		}
+	}
+	if _, err := c.r.scopedJobMarker(c.opt, ""); err != nil {
+		return err
 	}
 	inJSON, err := json.Marshal(c.input)
 	c.inJSON = inJSON
@@ -93,6 +96,10 @@ func (c *jobExecutionContext) JobID() string {
 		marker = c.r.RequestID()
 	}
 
+	marker, err := c.r.scopedJobMarker(c.opt, marker)
+	if err != nil {
+		panic("jobExecutionContext: JobID called before successful MarshalCheck")
+	}
 	c.key = encodeJobID(c.Handler(), c.input, c.InputJSON(), marker)
 	return c.key
 }

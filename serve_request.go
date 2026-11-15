@@ -85,13 +85,14 @@ type requestCache struct {
 	//guestcookiefound  bool
 	//ctx              context.Context
 
-	cachedLogin    bool
-	cachedUid      string
-	cachedName     string
-	cachedWritable bool
-	cachedJWTBody  []byte
-	cachedErr      error
-	authorizedBy   string
+	servicePrincipal bool
+	cachedLogin      bool
+	cachedUid        string
+	cachedName       string
+	cachedWritable   bool
+	cachedJWTBody    []byte
+	cachedErr        error
+	authorizedBy     string
 
 	parentjobid string
 	rootjobid   string

@@ -45,6 +45,11 @@ type JobConfig struct {
 }
 
 type JobOption struct {
+	// KeyScope is opt-in; changing it selects a new key namespace.
+	KeyScope KeyScope
+	// Reauthorize checks current identity state before a saved job executes.
+	// The restored identity is a snapshot, not proof of current account validity.
+	Reauthorize   func(*Runtime) error `json:"-"`
 	Async         bool
 	Cache         bool
 	CacheErrOnHit bool // used by JOBMODE_ONCE
@@ -135,17 +140,7 @@ func call_direct(sv *Server, r *Runtime, handler string, injson []byte, infunc f
 
 	opt := sv.handlerOptMap[handler]
 
-	var jec = jobExecutionContext{
-		r:               r,
-		opt:             opt,
-		inJSON:          injson,
-		inJSONMarshaled: true,
-		fromcall:        true,
-	}
-
 	r.cache.req_type = REQUEST_CLI
-	r.cache.parentjobid = jec.JobID()
-	r.cache.rootjobid = jec.JobID()
 
 	return opt.invoker(r, encodeHandlerName(opt), handlerVersion(opt), injson, true, infunc)
 }
@@ -239,9 +234,11 @@ func (rw *GenericFunction[T, U, E]) call_job(r *Runtime, input T, fromcall bool)
 		return zeroU, ErrJobInputEncodeFailed.With(err)
 	}
 
-	r.cache.req_type = REQUEST_CLI
-	r.cache.parentjobid = jec.JobID()
-	r.cache.rootjobid = jec.JobID()
+	previousRoot := r.cache.rootjobid
+	defer func() { r.cache.rootjobid = previousRoot }()
+	if r.cache.rootjobid == "" {
+		r.cache.rootjobid = jec.JobID()
+	}
 
 	var syserr error
 
@@ -345,7 +342,10 @@ func (rw *GenericFunction[T, U, E]) call_job(r *Runtime, input T, fromcall bool)
 		defer task.Cancel()
 	}
 
+	previousParent := r.cache.parentjobid
+	r.cache.parentjobid = jec.JobID()
 	output, err = rw.handlefunc(r, input)
+	r.cache.parentjobid = previousParent
 	if cacheExec {
 		// only cache job is not aborted
 		if r.memo.jobabortctrl == "" {
@@ -403,13 +403,17 @@ func (rw *GenericFunction[T, U, E]) invokeFunctionJSON(r *Runtime, handler, vers
 	var innererr error
 	updated := false
 	if hasMajorOrMinorVersionDiff(version, handlerVersion(rw.options)) {
+		if rw.options.Job.OnInputUpgrade == nil {
+			return key, nil, nil, ErrJobInputDecodeFailed
+		}
 		var updatein any
 		updated, updatein = rw.options.Job.OnInputUpgrade(version, time.Now(), injson)
 		if updated {
 			input2, ok2 := updatein.(T)
-			if ok2 {
-				input = input2
+			if !ok2 {
+				return key, nil, nil, ErrJobInputDecodeFailed
 			}
+			input = input2
 		}
 	}
 
@@ -427,7 +431,15 @@ func (rw *GenericFunction[T, U, E]) invokeFunctionJSON(r *Runtime, handler, vers
 		return key, nil, nil, ErrJobInputDecodeFailed.With(innererr)
 	}
 
-	key = encodeJobID(handler, input, injson, "")
+	marker, scopeErr := r.scopedJobMarker(rw.options, "")
+	if scopeErr != nil {
+		return key, nil, nil, scopeErr
+	}
+	key = encodeJobID(handler, input, injson, marker)
+	if direct {
+		r.cache.parentjobid = key
+		r.cache.rootjobid = key
+	}
 	if r.cache.requestid == "" {
 		r.cache.requestid = key
 	}
@@ -462,6 +474,10 @@ func (rw *GenericFunction[T, U, E]) invokeFunctionJSON(r *Runtime, handler, vers
 		}
 	}
 
+	if err := r.enforceACL(rw.options, input); err != nil {
+		return key, nil, nil, err
+	}
+
 	if direct && resourceSchedulingEnabled(rw.options.Job) {
 		outJSON, errJSON, syserr := marshalOutputSet[U, E](rw.call_job(r, input, true))
 		return key, outJSON, errJSON, syserr
@@ -483,8 +499,24 @@ func (rw *GenericFunction[T, U, E]) JobResult(r *Runtime, jobid string) (output 
 		return zeroU, ErrJobHandlerMismatch
 	}
 
+	if err := r.checkAuthentication(rw.options); err != nil {
+		return zeroU, err
+	}
+	if err := r.checkJobKeyScope(rw.options, jobid); err != nil {
+		return zeroU, err
+	}
+	ji, raw, outJSON, errJSON, resultErr := r.server.callSQLStrategy.resultWithInput(r.Context(), jobid, rw.options.Job.CacheExpire != 0)
+	if resultErr == nil && rw.options.ACLResource != "" {
+		var input T
+		if err := json.Unmarshal(raw, &input); err != nil {
+			return zeroU, err
+		}
+		if err := r.enforceACL(rw.options, input); err != nil {
+			return zeroU, err
+		}
+	}
 	unmarshalfn := unmarshalfnMake[U, E](r, rw.options, rw.upool, rw.epool, jid.Handler)
-	output, err, syserr = unmarshalfn(r.server.callSQLStrategy.Result(r.Context(), jobid, rw.options.Job.CacheExpire != 0))
+	output, err, syserr = unmarshalfn(ji, outJSON, errJSON, resultErr)
 
 	if syserr == nil {
 		return output, err
