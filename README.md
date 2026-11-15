@@ -10,6 +10,9 @@ OpenAPI definitions, MCP tools/resources/prompts, CLI-visible handlers, cached
 executions, background jobs, Casbin-backed ACL checks, and authenticated
 application endpoints.
 
+For an application-owned SQLite worker loop without a server or handler registry,
+see [Standalone SQLQueue](docs/SQL_QUEUE.md).
+
 The core idea is small:
 
 ```go
