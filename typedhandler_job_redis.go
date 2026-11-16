@@ -36,6 +36,9 @@ type RedisStreamType struct {
 
 func (rw *GenericFunction[T, U, E]) call_stream(r *Runtime, input T, fromcall bool) (output U, err error) {
 	var zeroU U
+	if r.sessionRef != nil && !rw.options.Job.DetachedSession {
+		return zeroU, errors.New("Redis stream jobs do not support sticky session inheritance; detach explicitly")
+	}
 
 	inJSON, err := json.Marshal(input)
 	if err != nil {

@@ -14,8 +14,9 @@ func getHostClient(host string) *fasthttp.HostClient {
 	}
 
 	client := &fasthttp.HostClient{
-		Addr:               host,
-		StreamResponseBody: true,
+		Addr:                      host,
+		MaxIdemponentCallAttempts: 1, // Never replay session operations after an ambiguous transport failure.
+		StreamResponseBody:        true,
 	}
 
 	actual, _ := hostClientsMap.LoadOrStore(host, client)

@@ -1,6 +1,7 @@
 package allino
 
 import (
+	"errors"
 	"regexp"
 	"sync"
 	"time"
@@ -14,6 +15,9 @@ type SessionOption struct {
 	Name        string
 	Version     string
 	UseResource map[string]int
+	// OnLost runs before the function when the runtime object has been replaced.
+	// Returning nil accepts the new generation; nil OnLost rejects with ErrSessionLost.
+	OnLost func(*Runtime, SessionRef) error `json:"-"`
 }
 
 type SessionConfig struct {
@@ -22,6 +26,7 @@ type SessionConfig struct {
 	Expire        time.Duration `json:"expire,omitempty"`
 	StickeyCookie CookieConfig  `json:"stickey_cookie,omitempty"`
 
+	NodeID    string `json:"node_id,omitempty"`
 	NodeIP    string `json:"nodeip,omitempty"`
 	NodeIPEnv string `json:"nodeip_env,omitempty"`
 
@@ -37,12 +42,37 @@ type SessionConfig struct {
 }
 
 func (c *SessionConfig) setup(sv *Server) (*sessionManager, error) {
+	if sv.SQL == nil {
+		return nil, errors.New("sticky sessions require SQL")
+	}
+	if err := initSessionSchema(sv); err != nil {
+		return nil, err
+	}
 	s := &sessionManager{
-		createSessionMap:   make(map[string]*GenericFunction[*CreateSessionInput, *CreateSessionOutput, error]),
+		processID:          xid.New().String(),
 		sessionStore:       make(map[string]*stickySessionEntry),
 		resourceConsumeMap: make(map[string]int),
 	}
 
+	if err := s.claimNode(sv); err != nil {
+		return nil, err
+	}
+	sv.TimeWheel.Add(5*time.Second, func() bool {
+		s.dequeueMu.Lock()
+		defer s.dequeueMu.Unlock()
+		if err := s.renewNode(sv); err != nil {
+			if !sv.Config.Log.Silent {
+				sv.Logger.Error("session node lease renewal failed", zap.Error(err))
+			}
+			// Fail closed: do not create or serve runtime objects after ownership loss.
+			s.validUntil = time.Time{}
+			if sv.appcancel != nil {
+				sv.appcancel()
+			}
+			return false
+		}
+		return true
+	})
 	s.startSessionGC(sv)
 	return s, nil
 }
@@ -52,14 +82,18 @@ var SessionExtension = NewExtension[any, any](
 	&ExtOption{
 		OnFunctionInit: func(s *Server, virtual *Runtime, opt *Option) (err error) {
 			if opt.Session.Type == "sticky" {
+				if opt.Job.DetachedSession {
+					return errors.New("session function cannot detach its session")
+				}
+				if opt.JobMode == JOBMODE_FANOUT || opt.JobMode == JOBMODE_REPLAY || opt.JobMode == JOBMODE_REPLAYALL {
+					return errors.New("sticky job sessions require SQL backend")
+				}
 				if s.session == nil {
 					s.session, err = s.Config.Session.setup(s)
 					if err != nil {
 						return err
 					}
 				}
-
-				s.session.addSessionGroup(s, opt.Session.Name)
 			}
 			return nil
 		},
@@ -67,8 +101,8 @@ var SessionExtension = NewExtension[any, any](
 )
 
 type sessionManager struct {
-	// immutable
-	createSessionMap map[string]*GenericFunction[*CreateSessionInput, *CreateSessionOutput, error]
+	processID  string
+	validUntil time.Time
 
 	// sessionStore is protected by dequeueMu
 	sessionStore map[string]*stickySessionEntry
@@ -77,78 +111,6 @@ type sessionManager struct {
 	resourceConsumeMap map[string]int
 
 	dequeueMu sync.Mutex
-}
-
-type CreateSessionInput struct {
-	UseResource map[string]int `json:"use"`
-}
-
-type CreateSessionOutput struct {
-	Token string `json:"token"`
-}
-
-func (s *sessionManager) addSessionGroup(sv *Server, name string) {
-	_, ok := s.createSessionMap[name]
-	if ok {
-		return
-	}
-
-	var handler *GenericFunction[*CreateSessionInput, *CreateSessionOutput, error]
-	handler = NewFunction(
-		Option{
-			Name:    "allino_create_session_" + name,
-			Version: "1.0.0",
-			JobMode: "dispatch",
-			Job: JobOption{
-				CacheExpire: 15 * time.Minute,
-			},
-		},
-		func(r *Runtime, param *CreateSessionInput) (*CreateSessionOutput, error) {
-			sid := xid.New().String()
-
-			entry := &stickySessionEntry{
-				preserved: true,
-				sid:       sid,
-				name:      name,
-				use:       param.UseResource,
-				expireAt:  time.Now().Add(r.config.Session.Expire),
-			}
-
-			r.server.session.dequeueMu.Lock()
-			defer r.server.session.dequeueMu.Unlock()
-			conresult := r.server.session.entry_consume(r, entry)
-			if conresult == CONSUME_OVERFLOW {
-				r.MarkRequeue()
-				return nil, NewError("resource full error")
-			}
-
-			r.server.session.sessionStore[entry.sid] = entry
-
-			if conresult == CONSUME_FULL {
-				r.server.jobManager.resourcelockedHandlers.Add(encodeHandlerName(handler.options))
-			}
-
-			token, err := encodeSession(r, sessionToken{
-				NodeIP:    r.server.NodeIP(),
-				Name:      name,
-				SessionID: sid,
-				CreateAt:  time.Now().Unix(),
-			})
-			if err != nil {
-				return nil, err
-			}
-
-			if !sv.Config.Log.Silent {
-				sv.Logger.Debug("session created", zap.String("name", name))
-			}
-			return &CreateSessionOutput{
-				Token: token,
-			}, nil
-		},
-	)
-
-	s.createSessionMap[name] = handler
-	sv.TypedHandle(handler)
 }
 
 const (
@@ -218,7 +180,7 @@ func (s *sessionManager) startSessionGC(sv *Server) {
 		defer s.dequeueMu.Unlock()
 
 		for k, entry := range s.sessionStore {
-			if now.After(entry.expireAt) {
+			if sv.Config.Session.Expire > 0 && now.After(entry.expireAt) {
 				s.mayDeleteSession(sv, k, entry)
 			}
 		}
@@ -227,6 +189,9 @@ func (s *sessionManager) startSessionGC(sv *Server) {
 }
 
 func (s *sessionManager) mayDeleteSession(sv *Server, sid string, entry *stickySessionEntry) bool {
+	if entry.active > 0 {
+		return false
+	}
 	if f, ok := entry.value.(SessionKeepAliver); ok {
 		ka := f.ShouldKeepAlive(sv)
 		if ka {
@@ -237,18 +202,17 @@ func (s *sessionManager) mayDeleteSession(sv *Server, sid string, entry *stickyS
 
 	if f, ok := entry.value.(SessionFinalizer); ok {
 		err := f.Close(sv)
-		if err != nil && !sv.Config.Log.Silent {
-			sv.Logger.Error("session close failed", zap.Error(err))
+		if err != nil {
+			if !sv.Config.Log.Silent {
+				sv.Logger.Error("session close failed", zap.Error(err))
+			}
+			return false
 		}
 	}
 
 	delete(s.sessionStore, sid)
 
-	conresult := s.entry_free(sv, entry)
-	if conresult == CONSUME_OK {
-		handler := encodeHandlerName(s.createSessionMap[entry.name].options)
-		sv.jobManager.resourcelockedHandlers.Remove(handler)
-	}
+	s.entry_free(sv, entry)
 
 	return true
 }

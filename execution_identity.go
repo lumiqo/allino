@@ -50,6 +50,15 @@ func (r *Runtime) checkAuthentication(opt *Option) error {
 }
 
 func (r *Runtime) scopedJobMarker(opt *Option, marker string) (string, error) {
+	if r.sessionRef != nil && !opt.Job.DetachedSession {
+		data, _ := json.Marshal([]string{r.sessionRef.Name, r.sessionRef.ID})
+		sum := sha256.Sum256(data)
+		suffix := "session-" + hex.EncodeToString(sum[:])
+		if marker != "" {
+			marker += "."
+		}
+		marker += suffix
+	}
 	scope := opt.Job.KeyScope
 	if scope == "" || scope == KeyScopeGlobal {
 		return marker, nil

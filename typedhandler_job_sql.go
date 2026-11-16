@@ -37,6 +37,7 @@ var sqlStatusCodeStrings = []string{
 type functionInvoker = func(r *Runtime, handler, version string, injson []byte, direct bool, infunc func(input any) error) (key string, outjson []byte, err []byte, syserr error)
 
 type callSQLStrategy struct {
+	nodeID   string
 	name     string
 	db       *sql.DB
 	issqlite bool
@@ -94,6 +95,7 @@ func (t *sqlJobTask) Requeue(ctx context.Context, delay_sec int) error {
 func newcallSQLStrategy(sv *Server) *callSQLStrategy {
 	s := &callSQLStrategy{
 		name:         "sql",
+		nodeID:       sv.sessionNodeID(),
 		db:           sv.SQL,
 		issqlite:     false,
 		waitInterval: sv.Config.JobConfig.WaitInterval,
@@ -284,8 +286,8 @@ func (c *callSQLStrategy) Enqueue(
 	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO executions
-(key, handler, version, status, parentid, rootid, priority, ttl, created_at, updated_at, run_at, input,resource_key,user_context,dependency_capable)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+(key, handler, version, status, parentid, rootid, priority, ttl, created_at, updated_at, run_at, input,resource_key,user_context,dependency_capable,session_context,session_node)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
 ON CONFLICT(key) DO UPDATE SET
 	handler=excluded.handler,
@@ -295,6 +297,7 @@ ON CONFLICT(key) DO UPDATE SET
  dependency_capable=excluded.dependency_capable,
  resource_key=excluded.resource_key,
  user_context=excluded.user_context,
+ session_context=excluded.session_context,session_node=excluded.session_node,
  resource_started_at=NULL,
  lease_token=NULL,
  leased_until=NULL,
@@ -309,7 +312,7 @@ ON CONFLICT(key) DO UPDATE SET
 WHERE (executions.status=2 AND executions.ttl < ?)
  OR (? AND executions.status IN (2,3))
 `, key, handler, meta.Version, meta.Status, meta.ParentID, meta.RootID,
-		meta.Priority, meta.TTL, now, now, now.Add(time.Duration(delay_sec)*time.Second), injson, meta.ResourceKey, encodeJobUser(meta.user), meta.Status == statusQueued, now, meta.refresh)
+		meta.Priority, meta.TTL, now, now, now.Add(time.Duration(delay_sec)*time.Second), injson, meta.ResourceKey, encodeJobUser(meta.user), meta.Status == statusQueued, encodeSessionRef(meta.session), sessionNode(meta.session), now, meta.refresh)
 
 	if err != nil {
 		return false, err
@@ -399,7 +402,7 @@ func (c *callSQLStrategy) Dequeue(
 		args = append(args, h) // handler IN (...)
 	}
 
-	args = append(args, now, now, now, now, now)
+	args = append(args, c.nodeID, now, now, now, now, now)
 	//optimizeWhere := ""
 
 	//if !c.issqlite {
@@ -420,6 +423,7 @@ WHERE id = (
   SELECT id
   FROM executions AS candidate
   WHERE candidate.status = 0 AND candidate.run_at <= ? AND candidate.handler IN (%s)
+  AND (candidate.session_node='' OR candidate.session_node=?)
   AND (candidate.resource_key='' OR (
     EXISTS (SELECT 1 FROM job_resources AS resource WHERE resource.resource_key=candidate.resource_key
       AND resource.next_start_at<=?
@@ -443,12 +447,12 @@ WHERE id = (
   LIMIT 1
 )
 RETURNING
-  id, key, handler, version, status, parentid, rootid, input,resource_key,user_context
+  id, key, handler, version, status, parentid, rootid, input,resource_key,user_context,session_context
 `, strings.Join(placeholders, ","))
 
 	row := tx.QueryRowContext(ctx, q, args...)
 	var id int64
-	var userContext sql.NullString
+	var userContext, sessionContext sql.NullString
 	if err := row.Scan(
 		&id,
 		&key,
@@ -460,6 +464,7 @@ RETURNING
 		&injson,
 		&meta.ResourceKey,
 		&userContext,
+		&sessionContext,
 	); err != nil {
 
 		// UPDATE が 0件なら RETURNING も 0行 -> sql.ErrNoRows
@@ -469,6 +474,11 @@ RETURNING
 		return nil, err
 	}
 
+	if sessionContext.Valid {
+		if err := json.Unmarshal([]byte(sessionContext.String), &meta.session); err != nil {
+			return nil, err
+		}
+	}
 	if userContext.Valid {
 		if err := json.Unmarshal([]byte(userContext.String), &meta.user); err != nil {
 			return nil, fmt.Errorf("decode job user: %w", err)

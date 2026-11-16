@@ -17,6 +17,10 @@ SQL jobs can return `JobPendingError` (or `errors.Join` of pending errors) to
 suspend until all referenced children finish, then rerun from the beginning.
 See [durable job dependencies](docs/JOB_DEPENDENCIES.md).
 
+Sticky sessions persist identity, node placement and runtime generations across
+restarts, and propagate through SQL jobs. See [persistent sessions](docs/PERSISTENT_SESSIONS.md)
+for loss handling, optimistic HTTP routing and the breaking migration.
+
 The core idea is small:
 
 ```go

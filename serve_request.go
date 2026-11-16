@@ -48,6 +48,7 @@ func (r Origin) String() string {
 }
 
 type Runtime struct {
+	sessionRef      *SessionRef
 	dependencyFrame *jobDependencyFrame // shared only within a leased SQL execution
 	ctx             context.Context     // per-execution cancellation (for leased jobs)
 	config          *Config

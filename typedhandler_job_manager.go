@@ -205,6 +205,7 @@ func (jobm *jobManager) runTask(sv *Server, opt *Option, jtask JobTask, delay ti
 		r.dependencyFrame = &jobDependencyFrame{task: task, called: map[string]bool{}}
 	}
 	r.restoreJobUser(jtask.Meta().user)
+	r.sessionRef = jtask.Meta().session
 	r.ctx = ctx
 	defer r.do_defer()
 	r.cache.requestid = jtask.Key()

@@ -50,14 +50,15 @@ type JobOption struct {
 	KeyScope KeyScope
 	// Reauthorize checks current identity state before a saved job executes.
 	// The restored identity is a snapshot, not proof of current account validity.
-	Reauthorize   func(*Runtime) error `json:"-"`
-	Async         bool
-	Cache         bool
-	CacheErrOnHit bool // used by JOBMODE_ONCE
-	Dedupe        bool
-	Priority      int
-	CacheExpire   time.Duration
-	Interval      time.Duration
+	Reauthorize     func(*Runtime) error `json:"-"`
+	DetachedSession bool                 // Do not inherit the caller session for this job.
+	Async           bool
+	Cache           bool
+	CacheErrOnHit   bool // used by JOBMODE_ONCE
+	Dedupe          bool
+	Priority        int
+	CacheExpire     time.Duration
+	Interval        time.Duration
 	// Resource limits apply to queued async/dispatch jobs whose input implements ResourceRequest.
 	MinInterval              time.Duration
 	MaxConcurrentPerResource int
@@ -511,6 +512,11 @@ func (rw *GenericFunction[T, U, E]) invokeFunctionJSON(r *Runtime, handler, vers
 		outJSON, errJSON, syserr := marshalOutputSet[U, E](rw.call_job(r, input, true))
 		return key, outJSON, errJSON, syserr
 	}
+	release, sessionErr := r.prepareFunctionSession(rw.options.Session)
+	if sessionErr != nil {
+		return key, nil, nil, sessionErr
+	}
+	defer release()
 	output, handlerErr := rw.handlefunc(r, input)
 	if !direct && r.dependencyFrame != nil && handler == r.dependencyFrame.task.handler {
 		ids, regular := splitJobPending(handlerErr)

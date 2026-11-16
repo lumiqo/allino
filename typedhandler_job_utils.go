@@ -48,6 +48,7 @@ type JobInfo struct {
 }
 
 type JobMeta struct {
+	session               *SessionRef
 	user                  *jobUser
 	refresh               bool
 	resources             []*JobResource

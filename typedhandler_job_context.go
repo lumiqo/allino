@@ -22,6 +22,7 @@ func (c *jobExecutionContext) JobMeta(status int) *JobMeta {
 	meta := JobMeta{
 		refresh:   c.r.memo.jobRefresh,
 		user:      c.r.snapshotJobUser(),
+		session:   c.r.snapshotSession(),
 		resources: c.opt.Job.Resources,
 		Version:   handlerVersion(c.opt),
 		Status:    status,
@@ -30,6 +31,9 @@ func (c *jobExecutionContext) JobMeta(status int) *JobMeta {
 		Priority:  c.opt.Job.Priority,
 	}
 
+	if c.opt.Job.DetachedSession {
+		meta.session = nil
+	}
 	if resourceLimitsEnabled(c.opt.Job) {
 		meta.ResourceKey, _ = getResourceKey(c.input)
 		meta.resourceMinInterval = c.opt.Job.MinInterval

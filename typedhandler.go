@@ -394,6 +394,9 @@ func (rw *GenericFunction[T, U, E]) callWithRefresh(r *Runtime, input T, refresh
 	}
 
 	output, err = rw.call_internal(&newR, input, true)
+	if r.sessionRef != newR.sessionRef {
+		r.sessionRef = newR.sessionRef
+	}
 	return
 }
 
@@ -404,7 +407,7 @@ func (rw *GenericFunction[T, U, E]) call_internal(r *Runtime, input T, fromcall 
 		return zeroU, err
 	}
 
-	if rw.options.Session.Type != "" {
+	if rw.options.Session.Type != "" && !r.sessionBound(rw.options.Session.Name) {
 		return rw.call_session(r, input, fromcall)
 	}
 

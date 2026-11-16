@@ -1,6 +1,9 @@
 package allino
 
-import "go.uber.org/zap"
+import (
+	"errors"
+	"go.uber.org/zap"
+)
 
 func callSQLInit(s *Server, opt *Option) error {
 	if err := validateResourceOptions(opt); err != nil {
@@ -32,6 +35,9 @@ func callSQLInit(s *Server, opt *Option) error {
 		sqlneed = true
 	}
 
+	if opt.Job.DetachedSession && !opt.Job.Async && opt.JobMode != JOBMODE_FANOUT && opt.JobMode != JOBMODE_REPLAY && opt.JobMode != JOBMODE_REPLAYALL {
+		return errors.New("session detachment requires an asynchronous job")
+	}
 	if sqlneed {
 		//hbackend := mergeSingle(s.Config.JobConfig.Backend, opt.Job.Backend)
 		if s.jobManager == nil {

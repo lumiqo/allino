@@ -2,22 +2,20 @@ package allino
 
 import "errors"
 
-//var CreateSessionMap map[string]*GenericFunction[*CreateSessionInput, *CreateSessionOutput, error]
-
 func (rw *GenericFunction[T, U, E]) call_session(r *Runtime, input T, fromcall bool) (output U, err error) {
-	r.cache.sessionname = rw.options.Session.Name
-	r.cache.sessionversion = rw.options.Session.Version
-
 	var zeroU U
-	if fromcall {
-		return zeroU, NewError("session can not be used with Handler.Call")
+	if fromcall && rw.options.Job.Async {
+		if r.sessionRef == nil || r.sessionRef.Name != rw.options.Session.Name {
+			return zeroU, errors.New("function requires a bound session")
+		}
+		return rw.call_job(r, input, true)
 	}
 
 	if rw.options.Session.Type == "sticky" {
 		return rw.call_sticky(r, input)
 	}
 
-	return zeroU, NewError("invalid settion type")
+	return zeroU, NewError("invalid session type")
 }
 
 // Called handler's session memory. (not marshaled at any time.)
