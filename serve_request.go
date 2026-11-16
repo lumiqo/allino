@@ -48,13 +48,14 @@ func (r Origin) String() string {
 }
 
 type Runtime struct {
-	ctx        context.Context // per-execution cancellation (for leased jobs)
-	config     *Config
-	fiber      *fiber.Ctx
-	logger     *zap.Logger
-	loggerWith *zap.Logger
-	redis      redis.UniversalClient
-	sql        *sql.DB
+	dependencyFrame *jobDependencyFrame // shared only within a leased SQL execution
+	ctx             context.Context     // per-execution cancellation (for leased jobs)
+	config          *Config
+	fiber           *fiber.Ctx
+	logger          *zap.Logger
+	loggerWith      *zap.Logger
+	redis           redis.UniversalClient
+	sql             *sql.DB
 
 	server *Server
 	memo   requestMemo

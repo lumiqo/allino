@@ -3,6 +3,7 @@ package allino
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"time"
@@ -243,6 +244,33 @@ func (rw *GenericFunction[T, U, E]) call_job(r *Runtime, input T, fromcall bool)
 	var syserr error
 
 	unmarshalfn := unmarshalfnMake[U, E](r, opt, rw.upool, rw.epool, jec.Handler())
+	if r.dependencyFrame != nil && asyncExec {
+		r.dependencyFrame.record(jec.JobID())
+		var pinned int
+		if e := c.db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM job_dependencies WHERE parent_key=? AND child_key=?", r.dependencyFrame.task.key, jec.JobID()).Scan(&pinned); e != nil {
+			return zeroU, e
+		}
+		if pinned > 0 {
+			if r.memo.jobRefresh {
+				return zeroU, fmt.Errorf("%w: %s", ErrJobDependencyPinned, jec.JobID())
+			}
+			ji, out, errb, e := c.Result(r.Context(), jec.JobID(), true)
+			if e != nil {
+				return zeroU, e
+			}
+			if ji.Meta.Version != handlerVersion(opt) {
+				return zeroU, fmt.Errorf("%w: pinned result version changed for %s", ErrJobDependencyInvalid, jec.JobID())
+			}
+			if ji.Meta.Status == statusError {
+				out = nil // A queue caller may retain diagnostic output alongside failure.
+			}
+			_, result, failure, decodeErr := unmarshalOutputSet[U, E](ji, rw.upool, rw.epool, out, errb, nil)
+			if decodeErr != nil {
+				return zeroU, decodeErr
+			}
+			return result, failure
+		}
+	}
 	if cacheExec && !r.memo.jobRefresh {
 		output, err, syserr = unmarshalfn(c.Hit(r.Context(), jec.Handler(), opt.Job.CacheExpire != 0, jec.JobID(), jec.InputJSON()))
 
@@ -348,7 +376,8 @@ func (rw *GenericFunction[T, U, E]) call_job(r *Runtime, input T, fromcall bool)
 	r.cache.parentjobid = previousParent
 	if cacheExec {
 		// only cache job is not aborted
-		if r.memo.jobabortctrl == "" {
+		ids, _ := splitJobPending(err)
+		if r.memo.jobabortctrl == "" && len(ids) == 0 {
 			outJSON, errJSON, syserr := marshalOutputSet[U, E](output, err)
 			if syserr == nil {
 
@@ -482,7 +511,18 @@ func (rw *GenericFunction[T, U, E]) invokeFunctionJSON(r *Runtime, handler, vers
 		outJSON, errJSON, syserr := marshalOutputSet[U, E](rw.call_job(r, input, true))
 		return key, outJSON, errJSON, syserr
 	}
-	outJSON, errJSON, syserr := marshalOutputSet[U, E](rw.handlefunc(r, input))
+	output, handlerErr := rw.handlefunc(r, input)
+	if !direct && r.dependencyFrame != nil && handler == r.dependencyFrame.task.handler {
+		ids, regular := splitJobPending(handlerErr)
+		if len(ids) > 0 && regular == nil {
+			return key, nil, nil, handlerErr
+		}
+		if regular != nil {
+			outJSON, errJSON, syserr := marshalOutputSet[U, error](output, regular)
+			return key, outJSON, errJSON, syserr
+		}
+	}
+	outJSON, errJSON, syserr := marshalOutputSet[U, E](output, handlerErr)
 	return key, outJSON, errJSON, syserr
 }
 

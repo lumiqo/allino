@@ -13,6 +13,7 @@ type JobStore interface {
 	Result(ctx context.Context, key string, volatile bool) (JobResult, error)
 	Requeue(ctx context.Context, key string, delaySec int) error
 	Free(ctx context.Context, key string) error
+	Dependencies(ctx context.Context, key string) (JobWaitInfo, error)
 	Status() JobStoreStatus
 }
 
@@ -93,6 +94,10 @@ func (s *sqlJobStore) Free(ctx context.Context, key string) error {
 	return s.strategy.Free(ctx, key)
 }
 
+func (s *sqlJobStore) Dependencies(ctx context.Context, key string) (JobWaitInfo, error) {
+	return s.strategy.dependencies(ctx, key)
+}
+
 func (s *sqlJobStore) Status() JobStoreStatus {
 	status := JobStoreStatus{
 		Configured:  true,
@@ -134,6 +139,8 @@ func jobStatusCode(status string) (int, error) {
 		return statusDone, nil
 	case "error":
 		return statusError, nil
+	case "waiting":
+		return statusWaiting, nil
 	}
 	code, err := strconv.Atoi(status)
 	if err != nil || code < 0 || code >= len(sqlStatusCodeStrings) {

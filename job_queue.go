@@ -90,6 +90,11 @@ func (q *SQLQueue) Complete(ctx context.Context, task JobTask, output any, failu
 	if !ok || owned == nil || owned.strategy != q.strategy || owned.handler != q.handler {
 		return errors.New("task does not belong to this SQLQueue")
 	}
+	ids, regular := splitJobPending(failure)
+	if len(ids) > 0 && regular == nil {
+		return owned.suspend(ctx, ids)
+	}
+	failure = regular
 	b, err := json.Marshal(output)
 	if err != nil {
 		return err
@@ -113,5 +118,35 @@ func (q *SQLQueue) Recover(ctx context.Context, key string) error {
 	c := q.strategy
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return requireLeaseMutation(c.db.ExecContext(ctx, `UPDATE executions SET status=0,run_at=?,retry_count=0,lease_token=NULL,leased_until=NULL,resource_started_at=NULL WHERE key=? AND handler=? AND status IN (0,2,3)`, time.Now(), key, q.handler))
+	tx, err := c.beginDependencyTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = checkDependencyMutation(ctx, tx, key); err != nil {
+		return err
+	}
+	err = requireLeaseMutation(tx.ExecContext(ctx, `UPDATE executions SET status=0,run_at=?,retry_count=0,lease_token=NULL,leased_until=NULL,resource_started_at=NULL WHERE key=? AND handler=? AND status IN (0,2,3)`, time.Now(), key, q.handler))
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM executions_results WHERE key=?", key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Suspend releases a leased task until all children reach a terminal result.
+// Children may belong to another handler in the same scheduler database.
+func (q *SQLQueue) Suspend(ctx context.Context, task JobTask, children ...string) error {
+	owned, ok := task.(*sqlJobTask)
+	if !ok || owned == nil || owned.strategy != q.strategy || owned.handler != q.handler {
+		return errors.New("task does not belong to this SQLQueue")
+	}
+	return owned.suspend(ctx, children)
+}
+
+// Dependencies returns the current wait generation and child states.
+func (q *SQLQueue) Dependencies(ctx context.Context, key string) (JobWaitInfo, error) {
+	return q.strategy.dependencies(ctx, key)
 }

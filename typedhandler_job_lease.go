@@ -79,8 +79,29 @@ func (t *sqlJobTask) mutateLease(ctx context.Context, operation string, duration
 		return requireLeaseMutation(c.db.ExecContext(ctx, `UPDATE executions SET leased_until=?,updated_at=?
    WHERE key=? AND status=1 AND lease_token=? AND leased_until>?`, now.Add(duration), now, t.key, t.leaseToken, now))
 	case "release":
-		return requireLeaseMutation(c.db.ExecContext(ctx, `DELETE FROM executions
-   WHERE key=? AND status=1 AND lease_token=? AND leased_until>?`, t.key, t.leaseToken, now))
+		tx, err := c.beginDependencyTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var n int
+		now = time.Now()
+		if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM executions WHERE key=? AND status=1 AND lease_token=? AND leased_until>?", t.key, t.leaseToken, now).Scan(&n); err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrJobLeaseLost
+		}
+		if err = checkDependencyMutation(ctx, tx, t.key); err != nil {
+			return err
+		}
+		if err = requireLeaseMutation(tx.ExecContext(ctx, "DELETE FROM executions WHERE key=? AND status=1 AND lease_token=? AND leased_until>?", t.key, t.leaseToken, time.Now())); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM job_dependencies WHERE parent_key=?", t.key); err != nil {
+			return err
+		}
+		return tx.Commit()
 	case "requeue":
 		return requireLeaseMutation(c.db.ExecContext(ctx, `UPDATE executions SET status=0,run_at=?,leased_until=NULL,lease_token=NULL,resource_started_at=NULL,
    updated_at=?,retry_count=COALESCE(retry_count,0)+1

@@ -61,8 +61,21 @@ return queue.Complete(ctx, task, result, applicationErr)
 - `Recover` is explicit operator recovery for terminal/queued jobs in this
   handler. It refuses leased rows, including expired rows until Reap fences them.
 
-Checkpoint state, durable wait/resume and cross-system reconciliation are not
-introduced here. Applications continue to own those policies.
+`Complete` interprets a returned `JobPendingError` (including wrapped errors and
+`errors.Join` containing only pending errors) as durable suspension instead of a
+terminal application error. All specified children must terminate before the
+parent is queued again. Ordinary failures take precedence over pending signals.
+
+`Suspend(ctx, task, children...)` explicitly performs the same transition.
+`Dependencies(ctx, key)` reports the current generation and child states.
+Suspension releases the lease and execution capacity without consuming a retry.
+Children must be durable queued SQL jobs without a TTL in the same database.
+Referenced outcomes remain pinned until the parent terminates; refresh, deletion
+and administrative recovery of pinned children are rejected. Administrative
+operations on a waiting parent are also rejected.
+
+See [job dependencies](JOB_DEPENDENCIES.md) for the complete contract and examples.
+Applications still own checkpoints and cross-system reconciliation.
 
 ## Verification
 

@@ -22,6 +22,7 @@ const (
 	statusLeased
 	statusDone
 	statusError
+	statusWaiting
 	statusSize
 )
 
@@ -30,6 +31,7 @@ var sqlStatusCodeStrings = []string{
 	"leased",
 	"done",
 	"error",
+	"waiting",
 }
 
 type functionInvoker = func(r *Runtime, handler, version string, injson []byte, direct bool, infunc func(input any) error) (key string, outjson []byte, err []byte, syserr error)
@@ -124,7 +126,10 @@ func (c *callSQLStrategy) Init(ctx context.Context, allow_migrate bool) error {
 		if err := c.migrateLeaseToken(ctx, false); err != nil {
 			return err
 		}
-		return c.migrateJobResources(ctx, false)
+		if err := c.migrateJobResources(ctx, false); err != nil {
+			return err
+		}
+		return c.migrateJobDependencies(ctx, false)
 	}
 
 	// 0:queued 1:leased 2:done 3:error
@@ -243,7 +248,10 @@ ON executions(key);
 	if err := c.migrateLeaseToken(ctx, true); err != nil {
 		return err
 	}
-	return c.migrateJobResources(ctx, true)
+	if err := c.migrateJobResources(ctx, true); err != nil {
+		return err
+	}
+	return c.migrateJobDependencies(ctx, true)
 }
 
 func (c *callSQLStrategy) Enqueue(
@@ -261,23 +269,30 @@ func (c *callSQLStrategy) Enqueue(
 
 	now := time.Now()
 
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := c.beginDependencyTx(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+	if meta.refresh {
+		if err = checkDependencyMutation(ctx, tx, key); err != nil {
+			return false, err
+		}
+	}
 	if err = registerResourcePolicy(ctx, tx, meta, now); err != nil {
 		return false, err
 	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO executions
-(key, handler, version, status, parentid, rootid, priority, ttl, created_at, updated_at, run_at, input,resource_key,user_context)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+(key, handler, version, status, parentid, rootid, priority, ttl, created_at, updated_at, run_at, input,resource_key,user_context,dependency_capable)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
 ON CONFLICT(key) DO UPDATE SET
 	handler=excluded.handler,
 	version=excluded.version,
 	status=excluded.status,
+ output=NULL,error=NULL,
+ dependency_capable=excluded.dependency_capable,
  resource_key=excluded.resource_key,
  user_context=excluded.user_context,
  resource_started_at=NULL,
@@ -294,7 +309,7 @@ ON CONFLICT(key) DO UPDATE SET
 WHERE (executions.status=2 AND executions.ttl < ?)
  OR (? AND executions.status IN (2,3))
 `, key, handler, meta.Version, meta.Status, meta.ParentID, meta.RootID,
-		meta.Priority, meta.TTL, now, now, now.Add(time.Duration(delay_sec)*time.Second), injson, meta.ResourceKey, encodeJobUser(meta.user), now, meta.refresh)
+		meta.Priority, meta.TTL, now, now, now.Add(time.Duration(delay_sec)*time.Second), injson, meta.ResourceKey, encodeJobUser(meta.user), meta.Status == statusQueued, now, meta.refresh)
 
 	if err != nil {
 		return false, err
@@ -493,13 +508,14 @@ func (c *callSQLStrategy) Reaping(ctx context.Context) error {
 		defer c.mu.Unlock()
 	}
 	now := time.Now()
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := c.beginDependencyTx(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	now = time.Now()
 	_, err = tx.ExecContext(ctx, `UPDATE executions SET status=3,
- error='{"message":"max retries exceeded during reaping"}',updated_at=?,lease_token=NULL
+ output=NULL,error='{"message":"max retries exceeded during reaping"}',updated_at=?,lease_token=NULL,leased_until=NULL,resource_started_at=NULL
  WHERE status=1 AND leased_until<? AND COALESCE(retry_count,0)>=?`, now, now, c.maxretry)
 	if err != nil {
 		return err
@@ -509,7 +525,19 @@ func (c *callSQLStrategy) Reaping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM executions WHERE status IN (2,3) AND ttl IS NOT NULL AND ttl<?`, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO executions_results
+ (key,handler,version,status,parentid,rootid,ttl,input,output,error,created_at,updated_at)
+ SELECT key,handler,version,status,parentid,rootid,ttl,input,output,error,created_at,updated_at FROM executions
+ WHERE status=3 AND ttl IS NULL AND dependency_capable=1
+ ON CONFLICT(key) DO UPDATE SET status=excluded.status,output=excluded.output,error=excluded.error,updated_at=excluded.updated_at
+ WHERE executions_results.status<>2`)
+	if err != nil {
+		return err
+	}
+	if err = settleJobDependencies(ctx, tx, now); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM executions WHERE status IN (2,3) AND ttl IS NOT NULL AND ttl<? AND NOT EXISTS (SELECT 1 FROM job_dependencies WHERE child_key=executions.key)`, now)
 	if err != nil {
 		return err
 	}
@@ -557,18 +585,22 @@ func (c *callSQLStrategy) doneAsyncWithLease(
 
 	now := time.Now()
 
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := c.beginDependencyTx(ctx)
 	if err != nil {
 		return err
 	}
 
 	defer tx.Rollback()
+	now = time.Now()
 	if leaseToken == "" {
 		return ErrJobLeaseLost
 	}
 	guard := " WHERE key=? AND status=1 AND lease_token=? AND leased_until>?"
 	guardArgs := []any{key, leaseToken, now}
 	if meta.TTL != nil {
+		if err = checkDependencyMutation(ctx, tx, key); err != nil {
+			return err
+		}
 		args := append([]any{status, meta.TTL, outjson, errjson, now}, guardArgs...)
 		result, updateErr := tx.ExecContext(ctx, `UPDATE executions SET status=?,ttl=?,output=?,error=?,updated_at=?,lease_token=NULL,leased_until=NULL`+guard, args...)
 		err = requireLeaseMutation(result, updateErr)
@@ -576,8 +608,8 @@ func (c *callSQLStrategy) doneAsyncWithLease(
 			return err
 		}
 	} else {
-		args := append([]any{status, meta.TTL, now}, guardArgs...)
-		result, updateErr := tx.ExecContext(ctx, `UPDATE executions SET status=?,ttl=?,updated_at=?,lease_token=NULL,leased_until=NULL`+guard, args...)
+		args := append([]any{status, meta.TTL, outjson, errjson, now}, guardArgs...)
+		result, updateErr := tx.ExecContext(ctx, `UPDATE executions SET status=?,ttl=?,output=?,error=?,updated_at=?,lease_token=NULL,leased_until=NULL,resource_started_at=NULL`+guard, args...)
 		err = requireLeaseMutation(result, updateErr)
 		if err != nil {
 			return err
@@ -610,6 +642,9 @@ func (c *callSQLStrategy) doneAsyncWithLease(
 		return err
 	}
 
+	if err = settleJobDependencies(ctx, tx, now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -622,12 +657,21 @@ func (c *callSQLStrategy) Free(
 		defer c.mu.Unlock()
 	}
 
-	_, err := c.db.ExecContext(ctx, `
-	DELETE FROM executions 
-	WHERE key = ?
-	`, key)
-
-	return err
+	tx, err := c.beginDependencyTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = checkDependencyMutation(ctx, tx, key); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM executions WHERE key=?", key); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM job_dependencies WHERE parent_key=?", key); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (c *callSQLStrategy) Result(ctx context.Context, key string, volatile bool) (JobInfo, []byte, []byte, error) {
@@ -803,12 +847,15 @@ func (c *callSQLStrategy) Done(
 
 	now := time.Now()
 
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := c.beginDependencyTx(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	if err = checkDependencyMutation(ctx, tx, key); err != nil {
+		return err
+	}
 	if meta.TTL != nil {
 		_, err = tx.ExecContext(ctx, `
 	INSERT INTO executions
@@ -943,7 +990,15 @@ func (c *callSQLStrategy) requeue(ctx context.Context, key string, delay_sec int
 	now := time.Now()
 	runAt := now.Add(time.Duration(delay_sec) * time.Second)
 
-	_, err := c.db.ExecContext(ctx, `
+	tx, err := c.beginDependencyTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = checkDependencyMutation(ctx, tx, key); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
   UPDATE executions
   SET 
     status = 0, -- queued
@@ -956,7 +1011,10 @@ func (c *callSQLStrategy) requeue(ctx context.Context, key string, delay_sec int
   WHERE key = ?
   `, runAt, now, key)
 
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (c *callSQLStrategy) Total(ctx context.Context, jobid ...string) (map[string]int, error) {

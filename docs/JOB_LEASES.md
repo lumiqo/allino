@@ -20,8 +20,11 @@ external effects must remain idempotent.
 This protection applies to dequeued SQL `JobTask` instances. Administrative
 `JobStore.Free` / `Requeue` operations intentionally remain key-based. The
 synchronous cache/dedupe modes and Redis stream delivery retain their existing
-ownership semantics. `async` still discards output on completion; use `dispatch`
-when callers need to retrieve a cached result.
+ownership semantics. SQL workers now retain `async` terminal outcomes as well,
+so a suspended parent can reuse the child's result on replay. Normal async calls
+do not implicitly gain the dispatch cache contract. Returned `JobPendingError`
+suspends a SQL job; see [job dependencies](JOB_DEPENDENCIES.md).
+Administrative deletion/requeue rejects pinned child results and waiting parents.
 
 ## Existing databases
 

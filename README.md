@@ -13,6 +13,10 @@ application endpoints.
 For an application-owned SQLite worker loop without a server or handler registry,
 see [Standalone SQLQueue](docs/SQL_QUEUE.md).
 
+SQL jobs can return `JobPendingError` (or `errors.Join` of pending errors) to
+suspend until all referenced children finish, then rerun from the beginning.
+See [durable job dependencies](docs/JOB_DEPENDENCIES.md).
+
 The core idea is small:
 
 ```go

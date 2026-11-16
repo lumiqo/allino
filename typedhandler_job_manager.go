@@ -201,6 +201,9 @@ func (jobm *jobManager) runTask(sv *Server, opt *Option, jtask JobTask, delay ti
 	// Preserve interval accounting from when this slot accepted the task.
 	started = scheduledAt
 	r := NewRuntime(sv, nil)
+	if task, ok := jtask.(*sqlJobTask); ok {
+		r.dependencyFrame = &jobDependencyFrame{task: task, called: map[string]bool{}}
+	}
 	r.restoreJobUser(jtask.Meta().user)
 	r.ctx = ctx
 	defer r.do_defer()
@@ -226,6 +229,32 @@ func (jobm *jobManager) runTask(sv *Server, opt *Option, jtask JobTask, delay ti
 		return
 	}
 	var err error
+	if r.dependencyFrame != nil {
+		ids, regular := splitJobPending(syserr)
+		if len(ids) > 0 && regular == nil {
+			if r.memo.jobabortctrl != "" {
+				regular = ErrJobControlConflict
+			} else if regular = r.dependencyFrame.validate(ids); regular == nil {
+				err = r.dependencyFrame.task.suspend(ctx, ids)
+				if err == nil {
+					return
+				}
+				if !errors.Is(err, ErrJobDependencyInvalid) && !errors.Is(err, ErrJobDependencyCycle) {
+					if !r.config.Log.Silent {
+						r.logger.Error("job suspend failed", zap.String("handler", jtask.Handler()), zap.Error(err))
+					}
+					return
+				}
+				regular = err
+			}
+		}
+		if regular != nil {
+			r.memo.jobabortctrl = ""
+			outjson = nil
+			_, errjson, _ = marshalOutputSet[any, error](nil, regular)
+			syserr = nil
+		}
+	}
 	event := "job completed"
 	switch {
 	case syserr != nil:
@@ -233,13 +262,23 @@ func (jobm *jobManager) runTask(sv *Server, opt *Option, jtask JobTask, delay ti
 		if !r.config.Log.Silent {
 			r.logger.Error("job failed", zap.String("handler", jtask.Handler()), zap.Error(syserr))
 		}
-		err = jtask.Fail(ctx)
+		if r.dependencyFrame != nil {
+			_, failure, _ := marshalOutputSet[any, error](nil, syserr)
+			err = jtask.Success(ctx, jtask.Handler(), jtask.Meta(), jtask.Key(), jtask.Input(), nil, failure)
+		} else {
+			err = jtask.Fail(ctx)
+		}
 	case r.memo.jobabortctrl == JOB_ABORT_REQUEUE || r.memo.jobabortctrl == JOB_ABORT_REQUEUE_AT:
 		event = "job requeued"
 		err = jtask.Requeue(ctx, requeueDelay(r))
 	case r.memo.jobabortctrl == JOB_ABORT:
 		event = "job aborted"
-		err = jtask.Fail(ctx)
+		if r.dependencyFrame != nil {
+			_, failure, _ := marshalOutputSet[any, error](nil, errors.New("job aborted"))
+			err = jtask.Success(ctx, jtask.Handler(), jtask.Meta(), jtask.Key(), jtask.Input(), nil, failure)
+		} else {
+			err = jtask.Fail(ctx)
+		}
 	case opt.Job.Cache:
 		event = "job completed/cached"
 		if opt.Job.CacheExpire != 0 {
@@ -248,7 +287,11 @@ func (jobm *jobManager) runTask(sv *Server, opt *Option, jtask JobTask, delay ti
 		}
 		err = jtask.Success(ctx, jtask.Handler(), jtask.Meta(), jtask.Key(), jtask.Input(), outjson, errjson)
 	default:
-		err = jtask.Fail(ctx)
+		if r.dependencyFrame != nil {
+			err = jtask.Success(ctx, jtask.Handler(), jtask.Meta(), jtask.Key(), jtask.Input(), outjson, errjson)
+		} else {
+			err = jtask.Fail(ctx)
+		}
 	}
 	if !r.config.Log.Silent {
 		if err != nil {
@@ -291,7 +334,7 @@ func (jobm *jobManager) WaitForJob(ctx context.Context, c callStrategy, jobid st
 			}
 			progressf(jobStatusCount(counts, statusDone), jobStatusCount(counts, statusError), total)
 		}
-		if jobStatusCount(counts, statusQueued) == 0 && jobStatusCount(counts, statusLeased) == 0 {
+		if jobStatusCount(counts, statusQueued) == 0 && jobStatusCount(counts, statusLeased) == 0 && jobStatusCount(counts, statusWaiting) == 0 {
 			return nil
 		}
 		select {
